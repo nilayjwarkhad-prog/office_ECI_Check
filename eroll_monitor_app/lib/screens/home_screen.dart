@@ -1000,31 +1000,56 @@ class _StateCard extends StatelessWidget {
         ),
         subtitle: Padding(
           padding: const EdgeInsets.only(top: 4),
-          child: Row(
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
             children: [
-              Container(
-                padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 3),
-                decoration: BoxDecoration(
-                  color: badgeBg,
-                  borderRadius: BorderRadius.circular(999),
-                ),
-                child: Text(
-                  state.isLive ? 'DATA HAS COME' : 'NOT COME YET',
-                  style: TextStyle(
-                    fontSize: 10.5,
-                    fontWeight: FontWeight.w700,
-                    color: badgeFg,
+              Row(
+                children: [
+                  Container(
+                    padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 3),
+                    decoration: BoxDecoration(
+                      color: badgeBg,
+                      borderRadius: BorderRadius.circular(999),
+                    ),
+                    child: Text(
+                      state.isLive ? 'DATA HAS COME' : 'NOT COME YET',
+                      style: TextStyle(
+                        fontSize: 10.5,
+                        fontWeight: FontWeight.w700,
+                        color: badgeFg,
+                      ),
+                    ),
                   ),
-                ),
+                  if (state.isLive) ...[
+                    const SizedBox(width: 8),
+                    Flexible(
+                      child: Text(
+                        '${state.districtCount} dist • ${state.acCount} ACs',
+                        overflow: TextOverflow.ellipsis,
+                        style: TextStyle(fontSize: 11.5, color: Colors.grey.shade600),
+                      ),
+                    ),
+                  ],
+                ],
               ),
-              if (state.isLive) ...[
-                const SizedBox(width: 8),
-                Flexible(
-                  child: Text(
-                    '${state.districtCount} dist • ${state.acCount} ACs',
-                    overflow: TextOverflow.ellipsis,
-                    style: TextStyle(fontSize: 11.5, color: Colors.grey.shade600),
-                  ),
+              if (state.isLive && state.languages.isNotEmpty) ...[
+                const SizedBox(height: 5),
+                Row(
+                  children: [
+                    const Icon(Icons.translate, size: 12.5, color: Color(0xFF1A237E)),
+                    const SizedBox(width: 4),
+                    Expanded(
+                      child: Text(
+                        state.languages,
+                        overflow: TextOverflow.ellipsis,
+                        style: const TextStyle(
+                          fontSize: 11.5,
+                          fontWeight: FontWeight.w600,
+                          color: Color(0xFF1A237E),
+                        ),
+                      ),
+                    ),
+                  ],
                 ),
               ],
             ],
@@ -1038,6 +1063,8 @@ class _StateCard extends StatelessWidget {
             label: 'Dropdown Columns',
             value: '${state.totalSelects} total (${state.extraSelectCount} added)',
           ),
+          if (state.languages.isNotEmpty)
+            _DetailRow(label: 'Languages', value: state.languages),
           if (state.rollTypes.isNotEmpty)
             _DetailRow(label: 'Roll Type', value: state.rollTypes),
           if (state.extraColumns.isNotEmpty)

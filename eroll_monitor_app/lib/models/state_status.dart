@@ -7,6 +7,7 @@ class StateStatus {
   final int extraSelectCount;
   final String extraColumns;
   final String rollTypes;
+  final String languages;
   final int districtCount;
   final int acCount;
   final int? apiStatus;
@@ -22,6 +23,7 @@ class StateStatus {
     required this.extraSelectCount,
     required this.extraColumns,
     required this.rollTypes,
+    this.languages = '',
     required this.districtCount,
     required this.acCount,
     required this.apiStatus,
@@ -40,6 +42,7 @@ class StateStatus {
         'extra_select_count': extraSelectCount,
         'extra_columns': extraColumns,
         'roll_types': rollTypes,
+        'languages': languages,
         'district_count': districtCount,
         'ac_count': acCount,
         'api_status': apiStatus,
@@ -57,6 +60,7 @@ class StateStatus {
       extraSelectCount: (json['extra_select_count'] as num?)?.toInt() ?? 0,
       extraColumns: (json['extra_columns'] ?? '').toString(),
       rollTypes: (json['roll_types'] ?? '').toString(),
+      languages: (json['languages'] ?? '').toString(),
       districtCount: (json['district_count'] as num?)?.toInt() ?? 0,
       acCount: (json['ac_count'] as num?)?.toInt() ?? 0,
       apiStatus: (json['api_status'] as num?)?.toInt(),

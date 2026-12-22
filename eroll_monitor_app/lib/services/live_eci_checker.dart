@@ -413,10 +413,38 @@ class LiveEciWebChecker {
         ? Array.from(distSel.options)
             .filter((o) => o.value && !o.text.toLowerCase().includes('select')).length
         : 0;
-      const acCount = acSel
+      const acOptions = acSel
         ? Array.from(acSel.options)
-            .filter((o) => o.value && !o.text.toLowerCase().includes('select')).length
-        : 0;
+            .filter((o) => o.value && !o.text.toLowerCase().includes('select'))
+        : [];
+      const acCount = acOptions.length;
+
+      let langList = [];
+      const langSel = document.getElementById('langCd');
+      if (langSel) {
+        langList = Array.from(langSel.options)
+          .filter((o) => o.value && !o.text.toLowerCase().includes('select'))
+          .map((o) => o.text.trim());
+      }
+      if (langList.length === 0 && langSel && acSel && acOptions.length > 0) {
+        const prevVal = acSel.value;
+        valueSetter.call(acSel, acOptions[0].value);
+        if (acSel._valueTracker) acSel._valueTracker.setValue(prevVal);
+        acSel.dispatchEvent(new Event('input', { bubbles: true }));
+        acSel.dispatchEvent(new Event('change', { bubbles: true }));
+        for (let lw = 0; lw < 15; lw++) {
+          await sleep(150);
+          const curLangSel = document.getElementById('langCd');
+          if (!curLangSel) break;
+          const opts = Array.from(curLangSel.options)
+            .filter((o) => o.value && !o.text.toLowerCase().includes('select'))
+            .map((o) => o.text.trim());
+          if (opts.length > 0) {
+            langList = opts;
+            break;
+          }
+        }
+      }
 
       const hasData = apiSaysLive === true || extraSelects.length > 0;
       const rollTypes = domRollTypes.length > 0 ? domRollTypes : apiRollTypes;
@@ -432,6 +460,7 @@ class LiveEciWebChecker {
           ? extraCols.join(', ')
           : (hasData ? 'Roll Type, District, Assembly Constituency, Select Language' : ''),
         roll_types: rollTypes.join('; '),
+        languages: langList.join(', '),
         district_count: distCount,
         ac_count: acCount,
         api_status: apiStatus,

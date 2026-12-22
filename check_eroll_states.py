@@ -37,6 +37,7 @@ class StateCheckResult:
     extra_select_count: int
     extra_columns: str
     roll_types: str
+    languages: str
     district_count: int
     ac_count: int
     api_status: Optional[int]
@@ -189,16 +190,44 @@ def check_all_states(
                 for o in (dist_sel["options"] if dist_sel else [])
                 if o["value"] and "select" not in o["text"].lower()
             )
-            ac_count = sum(
-                1
+            ac_options = [
+                o["value"]
                 for o in (ac_sel["options"] if ac_sel else [])
                 if o["value"] and "select" not in o["text"].lower()
-            )
+            ]
+            ac_count = len(ac_options)
+
+            # Fetch available languages from #langCd by selecting the first available AC.
+            lang_sel = next((s for s in selects if s["id"] == "langCd"), None)
+            languages_list: List[str] = [
+                o["text"]
+                for o in (lang_sel["options"] if lang_sel else [])
+                if o["value"] and "select" not in o["text"].lower()
+            ]
+            if not languages_list and lang_sel and ac_options:
+                try:
+                    def is_lang_api(resp: Response) -> bool:
+                        return "get-ac-languages" in resp.url
+
+                    with page.expect_response(is_lang_api, timeout=8000):
+                        page.locator("#constituency").select_option(value=ac_options[0])
+                    page.wait_for_timeout(350)
+                    lang_form = read_form_state(page)
+                    lang_sel_after = next((s for s in lang_form["selects"] if s["id"] == "langCd"), None)
+                    languages_list = [
+                        o["text"]
+                        for o in (lang_sel_after["options"] if lang_sel_after else [])
+                        if o["value"] and "select" not in o["text"].lower()
+                    ]
+                except Exception:
+                    # Language lookup is best-effort; never fail the whole state check.
+                    pass
 
             has_data = len(extra_selects) > 0
             status = "DATA HAS COME" if has_data else "DATA HAS NOT COME"
             extra_cols_str = ", ".join(s["label"] for s in extra_selects)
             roll_types_str = "; ".join(roll_types)
+            languages_str = ", ".join(languages_list)
 
             result = StateCheckResult(
                 index=idx,
@@ -209,6 +238,7 @@ def check_all_states(
                 extra_select_count=len(extra_selects),
                 extra_columns=extra_cols_str,
                 roll_types=roll_types_str,
+                languages=languages_str,
                 district_count=district_count,
                 ac_count=ac_count,
                 api_status=api_status,
@@ -220,6 +250,8 @@ def check_all_states(
             details = f"cols={len(selects)}"
             if has_data:
                 details += f" | districts={district_count}, ACs={ac_count}"
+                if languages_str:
+                    details += f" | lang={languages_str}"
                 if roll_types:
                     details += f" | roll={roll_types_str}"
             if error_msg:
