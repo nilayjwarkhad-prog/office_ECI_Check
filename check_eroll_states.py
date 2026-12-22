@@ -68,20 +68,33 @@ def read_form_state(page) -> dict:
     )
 
 
-def open_eroll_page(page, max_attempts: int = 2) -> None:
-    """Open the download-eroll page (visiting the homepage first so the SPA bundle loads cleanly)."""
+def open_eroll_page(page, max_attempts: int = 4) -> None:
+    """Open the download-eroll page reliably (visiting homepage first and waiting for SPA mount)."""
     for attempt in range(1, max_attempts + 1):
         try:
             page.goto(HOME_URL, wait_until="load", timeout=60000)
+            # Wait for homepage React app to mount before moving to /download-eroll.
+            try:
+                page.wait_for_function(
+                    "() => document.body && document.body.innerText.trim().length > 100",
+                    timeout=20000,
+                )
+            except PlaywrightTimeoutError:
+                pass
             page.wait_for_timeout(1500)
             page.goto(EROLL_URL, wait_until="load", timeout=60000)
             page.wait_for_selector("#stateCode", state="visible", timeout=30000)
-            page.wait_for_timeout(1000)
+            page.wait_for_function(
+                "() => { const s = document.getElementById('stateCode'); return s && s.options && s.options.length > 10; }",
+                timeout=20000,
+            )
+            page.wait_for_timeout(1500)
             return
         except PlaywrightTimeoutError:
             if attempt == max_attempts:
                 raise
-            print(f"[warn] Page did not render on attempt {attempt}, retrying...")
+            print(f"[warn] Page did not render on attempt {attempt}/{max_attempts}, retrying...")
+            page.wait_for_timeout(2000 * attempt)
 
 
 def check_all_states(

@@ -141,6 +141,23 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
       for (final s in (prev?.results ?? const <StateStatus>[])) s.stateCode: s,
     };
 
+    // Sanity guard: never accept a bogus 0-live result when previous valid snapshot had live states.
+    if (fresh.dataHasComeCount == 0 && (prev?.dataHasComeCount ?? 0) >= 5) {
+      if (!mounted) return;
+      setState(() {
+        _checkingLive = false;
+        _liveProgress = null;
+      });
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(
+          content: Text(
+            'Live check returned 0 live states — ignored to protect existing data. Please try Sync from Cloud or retry.',
+          ),
+        ),
+      );
+      return;
+    }
+
     final newlyLive = <StateStatus>[];
     final newRolls = <StateStatus>[];
     final mergedResults = <StateStatus>[];
@@ -292,7 +309,23 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
                             : 'Connect Firebase (google-services.json) to enable live push alerts.',
                         style: TextStyle(fontSize: 13, color: Colors.grey.shade600),
                       ),
-                      const SizedBox(height: 16),
+                      const SizedBox(height: 10),
+                      if (_latestKnownSnapshot != null)
+                        Container(
+                          width: double.infinity,
+                          padding: const EdgeInsets.all(10),
+                          decoration: BoxDecoration(
+                            color: const Color(0xFFF4F6FA),
+                            borderRadius: BorderRadius.circular(10),
+                            border: Border.all(color: Colors.grey.shade300),
+                          ),
+                          child: Text(
+                            'Latest cloud check: ${_latestKnownSnapshot!.checkedAtDateTime != null ? DateFormat("dd MMM yyyy, hh:mm a").format(_latestKnownSnapshot!.checkedAtDateTime!) : _latestKnownSnapshot!.checkedAt}  •  '
+                            '${_latestKnownSnapshot!.dataHasComeCount} live, ${_latestKnownSnapshot!.dataHasNotComeCount} pending',
+                            style: const TextStyle(fontSize: 12, fontWeight: FontWeight.w600),
+                          ),
+                        ),
+                      const SizedBox(height: 12),
                       if (snapshot.connectionState == ConnectionState.waiting)
                         const Expanded(child: Center(child: CircularProgressIndicator()))
                       else if (snapshot.hasError)
@@ -356,7 +389,9 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
                                               borderRadius: BorderRadius.circular(6),
                                             ),
                                             child: Text(
-                                              ev.source == 'device' ? 'LIVE CHECK' : 'CLOUD',
+                                              ev.source == 'device'
+                                                  ? 'LIVE CHECK'
+                                                  : (ev.source == 'test' ? 'TEST ALERT' : 'CLOUD'),
                                               style: const TextStyle(
                                                 fontSize: 9.5,
                                                 fontWeight: FontWeight.w700,
@@ -550,6 +585,14 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
                   builder: (context, streamSnap) {
                     if (streamSnap.data != null) {
                       _latestKnownSnapshot = streamSnap.data;
+                      // If cloud data is newer than a manual phone check, automatically show the newer cloud data.
+                      final manualDt = _manualSnapshot?.checkedAtDateTime;
+                      final cloudDt = streamSnap.data!.checkedAtDateTime;
+                      if (_manualSnapshot != null &&
+                          cloudDt != null &&
+                          (manualDt == null || cloudDt.isAfter(manualDt))) {
+                        _manualSnapshot = null;
+                      }
                     }
                     final data = _manualSnapshot ?? streamSnap.data;
 

@@ -230,11 +230,23 @@ def main() -> int:
     args = parse_args()
 
     if args.test_notify:
-        init_firebase()
+        db = init_firebase()
+        title = "ECI Roll Monitor Connected"
+        body = "Test alert from your cloud monitor. You'll be notified when new state data goes live!"
+        db.collection(COLLECTION).document(LATEST_DOC).collection(EVENTS_SUBCOLLECTION).add(
+            {
+                "timestamp": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+                "year": args.year or "2027",
+                "title": title,
+                "body": body,
+                "source": "test",
+            }
+        )
         send_fcm_notification(
-            title="ECI Roll Monitor Connected",
-            body="Test alert from your cloud monitor. You'll be notified when new state data goes live!",
+            title=title,
+            body=body,
             data={"type": "test"},
+            notification_count=1,
         )
         return 0
 

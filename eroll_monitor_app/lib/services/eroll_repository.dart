@@ -25,11 +25,16 @@ class ErollRepository {
     if (cachedRaw != null && cachedRaw.isNotEmpty) {
       try {
         final decoded = jsonDecode(cachedRaw) as Map<String, dynamic>;
-        return MonitorSnapshot.fromJson(
+        final snap = MonitorSnapshot.fromJson(
           decoded,
           isFromCloud: false,
           isFromLiveDeviceCheck: true,
         );
+        // Ignore obviously corrupted cached snapshots (0 live states).
+        if (snap.dataHasComeCount > 0 || snap.totalStates == 0) {
+          return snap;
+        }
+        await prefs.remove(_cachedLiveSnapshotKey);
       } catch (_) {
         // Fall through to bundled asset.
       }

@@ -1,5 +1,5 @@
 {
-  "checked_at": "2026-12-22T11:47:25",
+  "checked_at": "2026-12-22T13:20:24",
   "url": "https://voters.eci.gov.in/download-eroll",
   "year": "2027",
   "total_states": 36,
@@ -212,9 +212,9 @@
       "roll_types": "",
       "district_count": 0,
       "ac_count": 0,
-      "api_status": null,
+      "api_status": 200,
       "status": "DATA HAS NOT COME",
-      "error": "Timed out waiting for roll-type API response"
+      "error": ""
     },
     {
       "index": 15,
@@ -332,9 +332,9 @@
       "roll_types": "SSR DraftRoll - 2027",
       "district_count": 12,
       "ac_count": 60,
-      "api_status": null,
+      "api_status": 200,
       "status": "DATA HAS COME",
-      "error": "Timed out waiting for roll-type API response"
+      "error": ""
     },
     {
       "index": 23,
