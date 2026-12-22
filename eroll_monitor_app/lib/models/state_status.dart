@@ -31,6 +31,22 @@ class StateStatus {
 
   bool get isLive => status == 'DATA HAS COME';
 
+  Map<String, dynamic> toJson() => {
+        'index': index,
+        'state_code': stateCode,
+        'state_name': stateName,
+        'year': year,
+        'total_selects': totalSelects,
+        'extra_select_count': extraSelectCount,
+        'extra_columns': extraColumns,
+        'roll_types': rollTypes,
+        'district_count': districtCount,
+        'ac_count': acCount,
+        'api_status': apiStatus,
+        'status': status,
+        'error': error,
+      };
+
   factory StateStatus.fromJson(Map<String, dynamic> json) {
     return StateStatus(
       index: (json['index'] as num?)?.toInt() ?? 0,
@@ -60,6 +76,7 @@ class MonitorSnapshot {
   final List<String> newlyLiveCodes;
   final List<StateStatus> results;
   final bool isFromCloud;
+  final bool isFromLiveDeviceCheck;
 
   const MonitorSnapshot({
     required this.checkedAt,
@@ -71,13 +88,26 @@ class MonitorSnapshot {
     required this.newlyLiveCodes,
     required this.results,
     required this.isFromCloud,
+    this.isFromLiveDeviceCheck = false,
   });
 
   DateTime? get checkedAtDateTime => DateTime.tryParse(checkedAt)?.toLocal();
 
+  Map<String, dynamic> toJson() => {
+        'checked_at': checkedAt,
+        'url': url,
+        'year': year,
+        'total_states': totalStates,
+        'data_has_come_count': dataHasComeCount,
+        'data_has_not_come_count': dataHasNotComeCount,
+        'newly_live_codes': newlyLiveCodes,
+        'results': results.map((r) => r.toJson()).toList(),
+      };
+
   factory MonitorSnapshot.fromJson(
     Map<String, dynamic> json, {
     required bool isFromCloud,
+    bool isFromLiveDeviceCheck = false,
   }) {
     final rawResults = (json['results'] as List<dynamic>? ?? [])
         .whereType<Map<String, dynamic>>()
@@ -103,6 +133,7 @@ class MonitorSnapshot {
       newlyLiveCodes: rawNewCodes,
       results: rawResults,
       isFromCloud: isFromCloud,
+      isFromLiveDeviceCheck: isFromLiveDeviceCheck,
     );
   }
 }
@@ -112,15 +143,25 @@ class MonitorEvent {
   final String title;
   final String body;
   final String year;
+  final String source;
 
   const MonitorEvent({
     required this.timestamp,
     required this.title,
     required this.body,
     required this.year,
+    this.source = 'cloud',
   });
 
   DateTime? get dateTime => DateTime.tryParse(timestamp)?.toLocal();
+
+  Map<String, dynamic> toJson() => {
+        'timestamp': timestamp,
+        'title': title,
+        'body': body,
+        'year': year,
+        'source': source,
+      };
 
   factory MonitorEvent.fromJson(Map<String, dynamic> json) {
     return MonitorEvent(
@@ -128,6 +169,7 @@ class MonitorEvent {
       title: (json['title'] ?? 'Roll Update').toString(),
       body: (json['body'] ?? '').toString(),
       year: (json['year'] ?? '').toString(),
+      source: (json['source'] ?? 'cloud').toString(),
     );
   }
 }

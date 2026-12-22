@@ -1,8 +1,10 @@
 import 'package:flutter/material.dart';
 import 'package:intl/intl.dart';
+import 'package:webview_flutter/webview_flutter.dart';
 
 import '../models/state_status.dart';
 import '../services/eroll_repository.dart';
+import '../services/live_eci_checker.dart';
 import '../services/notification_service.dart';
 
 enum _StateFilter { all, live, pending, newlyLive }
@@ -21,41 +23,246 @@ class HomeScreen extends StatefulWidget {
   State<HomeScreen> createState() => _HomeScreenState();
 }
 
-class _HomeScreenState extends State<HomeScreen> {
+class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
   final TextEditingController _searchController = TextEditingController();
   _StateFilter _filter = _StateFilter.all;
   String _searchQuery = '';
+
   MonitorSnapshot? _manualSnapshot;
-  bool _refreshing = false;
+  MonitorSnapshot? _latestKnownSnapshot;
+  LiveEciWebChecker? _liveChecker;
+  LiveCheckProgress? _liveProgress;
+  bool _checkingLive = false;
+  bool _syncingCloud = false;
+
+  @override
+  void initState() {
+    super.initState();
+    WidgetsBinding.instance.addObserver(this);
+    _syncUnreadBadge();
+  }
 
   @override
   void dispose() {
+    WidgetsBinding.instance.removeObserver(this);
+    _liveChecker?.dispose();
     _searchController.dispose();
     super.dispose();
   }
 
-  Future<void> _onRefresh() async {
-    setState(() => _refreshing = true);
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    if (state == AppLifecycleState.resumed) {
+      _syncUnreadBadge();
+    }
+  }
+
+  Future<void> _syncUnreadBadge() async {
+    await widget.notificationService.refreshUnreadFromStorage();
+    if (!widget.repository.firebaseReady) return;
     try {
-      final latest = await widget.repository.fetchLatestOnce();
+      final events = await widget.repository.fetchRecentEvents(limit: 25);
+      final cloudTimestamps = events
+          .where((e) => e.source != 'device')
+          .map((e) => e.timestamp)
+          .toList();
+      await widget.notificationService.syncUnreadWithCloudEvents(cloudTimestamps);
+    } catch (_) {
+      // Offline — keep locally stored unread badge count.
+    }
+  }
+
+  Future<void> _syncFromCloud() async {
+    if (_syncingCloud) return;
+    setState(() => _syncingCloud = true);
+    try {
+      final latest = await widget.repository.fetchLatestOnce(forceServer: true);
+      await _syncUnreadBadge();
       if (mounted) {
         setState(() => _manualSnapshot = latest);
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(
+            content: Text(
+              latest.isFromCloud
+                  ? 'Synced cloud data (${latest.dataHasComeCount} live, ${latest.dataHasNotComeCount} pending).'
+                  : 'Loaded saved snapshot (${latest.dataHasComeCount} live, ${latest.dataHasNotComeCount} pending).',
+            ),
+          ),
+        );
       }
     } catch (e) {
       if (mounted) {
         ScaffoldMessenger.of(context).showSnackBar(
-          SnackBar(content: Text('Refresh failed: $e')),
+          SnackBar(content: Text('Cloud sync failed: $e')),
         );
       }
     } finally {
       if (mounted) {
-        setState(() => _refreshing = false);
+        setState(() => _syncingCloud = false);
       }
     }
   }
 
+  void _startLiveCheck() {
+    if (_checkingLive) return;
+
+    _liveChecker?.dispose();
+    final checker = LiveEciWebChecker(
+      onProgress: (progress) {
+        if (!mounted) return;
+        setState(() => _liveProgress = progress);
+      },
+      onComplete: (freshSnapshot) async {
+        await _handleLiveCheckComplete(freshSnapshot);
+      },
+      onError: (error) {
+        if (!mounted) return;
+        setState(() {
+          _checkingLive = false;
+          _liveProgress = null;
+        });
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(content: Text(error)),
+        );
+      },
+    );
+
+    setState(() {
+      _liveChecker = checker;
+      _checkingLive = true;
+      _liveProgress = const LiveCheckProgress(message: 'Starting live ECI check...');
+    });
+    checker.start();
+  }
+
+  Future<void> _handleLiveCheckComplete(MonitorSnapshot fresh) async {
+    final prev = _manualSnapshot ?? _latestKnownSnapshot;
+    final prevMap = <String, StateStatus>{
+      for (final s in (prev?.results ?? const <StateStatus>[])) s.stateCode: s,
+    };
+
+    final newlyLive = <StateStatus>[];
+    final newRolls = <StateStatus>[];
+    final mergedResults = <StateStatus>[];
+
+    for (final cur in fresh.results) {
+      final old = prevMap[cur.stateCode];
+      if (cur.error.isNotEmpty && old != null) {
+        mergedResults.add(old);
+        continue;
+      }
+      mergedResults.add(cur);
+
+      if (old != null) {
+        if (!old.isLive && cur.isLive) {
+          newlyLive.add(cur);
+        } else if (old.isLive && cur.isLive) {
+          final oldRolls = old.rollTypes
+              .split(';')
+              .map((x) => x.trim())
+              .where((x) => x.isNotEmpty)
+              .toSet();
+          final curRolls = cur.rollTypes
+              .split(';')
+              .map((x) => x.trim())
+              .where((x) => x.isNotEmpty)
+              .toSet();
+          if (curRolls.difference(oldRolls).isNotEmpty) {
+            newRolls.add(cur);
+          }
+        }
+      }
+    }
+
+    final liveCount = mergedResults.where((r) => r.isLive).length;
+    final pendingCount = mergedResults.length - liveCount;
+    final updatedSnapshot = MonitorSnapshot(
+      checkedAt: fresh.checkedAt,
+      url: fresh.url,
+      year: fresh.year,
+      totalStates: mergedResults.length,
+      dataHasComeCount: liveCount,
+      dataHasNotComeCount: pendingCount,
+      newlyLiveCodes: newlyLive.map((s) => s.stateCode).toList(),
+      results: mergedResults..sort((a, b) => a.stateName.compareTo(b.stateName)),
+      isFromCloud: false,
+      isFromLiveDeviceCheck: true,
+    );
+
+    await widget.repository.saveLocalLiveSnapshot(updatedSnapshot);
+
+    if (newlyLive.isNotEmpty || newRolls.isNotEmpty) {
+      final changeCount = newlyLive.length + newRolls.length;
+      final title = newlyLive.isNotEmpty
+          ? (newlyLive.length == 1
+              ? 'ECI Data LIVE (${updatedSnapshot.year}): ${newlyLive.first.stateName}'
+              : 'ECI Data LIVE (${updatedSnapshot.year}): ${newlyLive.length} new states!')
+          : 'ECI Roll Update (${updatedSnapshot.year})';
+      final bodyParts = <String>[];
+      if (newlyLive.isNotEmpty) {
+        bodyParts.add('New LIVE: ${newlyLive.map((s) => s.stateName).join(", ")}');
+      }
+      if (newRolls.isNotEmpty) {
+        bodyParts.add('New roll type: ${newRolls.map((s) => s.stateName).join(", ")}');
+      }
+      bodyParts.add('Pending remaining: $pendingCount state(s)');
+      final body = bodyParts.join('\n');
+
+      await widget.repository.saveLocalEvent(
+        MonitorEvent(
+          timestamp: updatedSnapshot.checkedAt,
+          title: title,
+          body: body,
+          year: updatedSnapshot.year,
+          source: 'device',
+        ),
+      );
+      final badgeCount =
+          await widget.notificationService.incrementUnread(by: changeCount);
+      await widget.notificationService.showLocalAlert(
+        title: title,
+        body: body,
+        badgeNumber: badgeCount,
+      );
+    }
+
+    if (!mounted) return;
+    setState(() {
+      _checkingLive = false;
+      _liveProgress = null;
+      _manualSnapshot = updatedSnapshot;
+      _latestKnownSnapshot = updatedSnapshot;
+    });
+
+    ScaffoldMessenger.of(context).showSnackBar(
+      SnackBar(
+        content: Text(
+          newlyLive.isNotEmpty
+              ? 'Live check done! ${newlyLive.length} new state(s) LIVE!'
+              : 'Live check done: $liveCount live, $pendingCount pending (no new changes).',
+        ),
+      ),
+    );
+  }
+
   Future<void> _showEventsSheet() async {
-    showModalBottomSheet<void>(
+    final eventsFuture = widget.repository.fetchRecentEvents();
+
+    // Clear unread badge once user views Notification History.
+    eventsFuture.then((events) {
+      final latestCloudTs = events
+          .where((e) => e.source != 'device')
+          .map((e) => e.timestamp)
+          .fold<String?>(null, (best, cur) {
+        if (best == null) return cur;
+        return cur.compareTo(best) > 0 ? cur : best;
+      });
+      widget.notificationService.markAllRead(latestEventTimestamp: latestCloudTs);
+    }).catchError((_) {
+      widget.notificationService.markAllRead();
+    });
+
+    await showModalBottomSheet<void>(
       context: context,
       isScrollControlled: true,
       showDragHandle: true,
@@ -67,7 +274,7 @@ class _HomeScreenState extends State<HomeScreen> {
           maxChildSize: 0.9,
           builder: (context, scrollController) {
             return FutureBuilder<List<MonitorEvent>>(
-              future: widget.repository.fetchRecentEvents(),
+              future: eventsFuture,
               builder: (context, snapshot) {
                 return Padding(
                   padding: const EdgeInsets.fromLTRB(16, 0, 16, 20),
@@ -88,16 +295,6 @@ class _HomeScreenState extends State<HomeScreen> {
                       const SizedBox(height: 16),
                       if (snapshot.connectionState == ConnectionState.waiting)
                         const Expanded(child: Center(child: CircularProgressIndicator()))
-                      else if (!widget.repository.firebaseReady)
-                        Expanded(
-                          child: Center(
-                            child: Text(
-                              'No cloud events yet.\nOnce Firebase is linked, every new state alert will appear here.',
-                              textAlign: TextAlign.center,
-                              style: TextStyle(color: Colors.grey.shade700),
-                            ),
-                          ),
-                        )
                       else if (snapshot.hasError)
                         Expanded(
                           child: Center(
@@ -127,7 +324,9 @@ class _HomeScreenState extends State<HomeScreen> {
                                   : ev.timestamp;
                               return Card(
                                 elevation: 0,
-                                color: Colors.indigo.shade50,
+                                color: ev.source == 'device'
+                                    ? const Color(0xFFE8F5E9)
+                                    : Colors.indigo.shade50,
                                 shape: RoundedRectangleBorder(
                                   borderRadius: BorderRadius.circular(14),
                                 ),
@@ -136,12 +335,35 @@ class _HomeScreenState extends State<HomeScreen> {
                                   child: Column(
                                     crossAxisAlignment: CrossAxisAlignment.start,
                                     children: [
-                                      Text(
-                                        ev.title,
-                                        style: const TextStyle(
-                                          fontWeight: FontWeight.w700,
-                                          fontSize: 15,
-                                        ),
+                                      Row(
+                                        children: [
+                                          Expanded(
+                                            child: Text(
+                                              ev.title,
+                                              style: const TextStyle(
+                                                fontWeight: FontWeight.w700,
+                                                fontSize: 15,
+                                              ),
+                                            ),
+                                          ),
+                                          Container(
+                                            padding: const EdgeInsets.symmetric(
+                                              horizontal: 6,
+                                              vertical: 2,
+                                            ),
+                                            decoration: BoxDecoration(
+                                              color: Colors.white,
+                                              borderRadius: BorderRadius.circular(6),
+                                            ),
+                                            child: Text(
+                                              ev.source == 'device' ? 'LIVE CHECK' : 'CLOUD',
+                                              style: const TextStyle(
+                                                fontSize: 9.5,
+                                                fontWeight: FontWeight.w700,
+                                              ),
+                                            ),
+                                          ),
+                                        ],
                                       ),
                                       const SizedBox(height: 4),
                                       Text(ev.body, style: const TextStyle(fontSize: 13)),
@@ -211,19 +433,30 @@ class _HomeScreenState extends State<HomeScreen> {
           ],
         ),
         actions: [
-          IconButton(
-            tooltip: 'Notification history',
-            onPressed: _showEventsSheet,
-            icon: Icon(
-              widget.notificationService.isSubscribed
-                  ? Icons.notifications_active
-                  : Icons.notifications_outlined,
-            ),
+          ValueListenableBuilder<int>(
+            valueListenable: widget.notificationService.unreadCount,
+            builder: (context, count, _) {
+              return IconButton(
+                tooltip: 'Notification history',
+                onPressed: _showEventsSheet,
+                icon: Badge.count(
+                  count: count,
+                  isLabelVisible: count > 0,
+                  backgroundColor: Colors.redAccent,
+                  textColor: Colors.white,
+                  child: Icon(
+                    count > 0 || widget.notificationService.isSubscribed
+                        ? Icons.notifications_active
+                        : Icons.notifications_outlined,
+                  ),
+                ),
+              );
+            },
           ),
           IconButton(
-            tooltip: 'Refresh',
-            onPressed: _refreshing ? null : _onRefresh,
-            icon: _refreshing
+            tooltip: 'Check ECI live now',
+            onPressed: _checkingLive ? null : _startLiveCheck,
+            icon: _checkingLive
                 ? const SizedBox(
                     width: 18,
                     height: 18,
@@ -234,183 +467,293 @@ class _HomeScreenState extends State<HomeScreen> {
                   )
                 : const Icon(Icons.refresh),
           ),
-        ],
-      ),
-      body: StreamBuilder<MonitorSnapshot>(
-        stream: widget.repository.watchLatestSnapshot(),
-        builder: (context, streamSnap) {
-          final data = _manualSnapshot ?? streamSnap.data;
-
-          if (streamSnap.connectionState == ConnectionState.waiting && data == null) {
-            return const Center(child: CircularProgressIndicator());
-          }
-
-          if (data == null) {
-            return Center(
-              child: Padding(
-                padding: const EdgeInsets.all(24),
-                child: Text(
-                  streamSnap.hasError
-                      ? 'Failed to load data: ${streamSnap.error}'
-                      : 'No snapshot available.',
-                  textAlign: TextAlign.center,
+          PopupMenuButton<String>(
+            tooltip: 'More options',
+            onSelected: (value) {
+              if (value == 'live') {
+                _startLiveCheck();
+              } else if (value == 'cloud') {
+                _syncFromCloud();
+              }
+            },
+            itemBuilder: (context) => const [
+              PopupMenuItem(
+                value: 'live',
+                child: Row(
+                  children: [
+                    Icon(Icons.travel_explore, size: 18),
+                    SizedBox(width: 8),
+                    Text('Check ECI Live Now'),
+                  ],
                 ),
               ),
-            );
-          }
-
-          final filtered = _applyFilters(data);
-          final checkedLabel = data.checkedAtDateTime != null
-              ? DateFormat('dd MMM yyyy, hh:mm a').format(data.checkedAtDateTime!)
-              : data.checkedAt;
-
-          return RefreshIndicator(
-            onRefresh: _onRefresh,
-            child: ListView(
-              padding: const EdgeInsets.fromLTRB(14, 14, 14, 24),
-              children: [
-                _SourceBanner(
-                  isCloud: data.isFromCloud,
-                  year: data.year,
-                  checkedLabel: checkedLabel,
-                  alertsActive: widget.notificationService.isSubscribed,
-                ),
-                const SizedBox(height: 12),
-                Row(
+              PopupMenuItem(
+                value: 'cloud',
+                child: Row(
                   children: [
-                    Expanded(
-                      child: _SummaryCard(
-                        label: 'Total States',
-                        value: data.totalStates.toString(),
-                        color: const Color(0xFF283593),
-                        icon: Icons.public,
-                      ),
-                    ),
-                    const SizedBox(width: 8),
-                    Expanded(
-                      child: _SummaryCard(
-                        label: 'Data Come',
-                        value: data.dataHasComeCount.toString(),
-                        color: const Color(0xFF1B8A5A),
-                        icon: Icons.check_circle_outline,
-                      ),
-                    ),
-                    const SizedBox(width: 8),
-                    Expanded(
-                      child: _SummaryCard(
-                        label: 'Pending',
-                        value: data.dataHasNotComeCount.toString(),
-                        color: const Color(0xFFD97706),
-                        icon: Icons.hourglass_empty,
-                      ),
-                    ),
+                    Icon(Icons.cloud_sync, size: 18),
+                    SizedBox(width: 8),
+                    Text('Sync from Cloud'),
                   ],
                 ),
-                if (data.newlyLiveCodes.isNotEmpty) ...[
-                  const SizedBox(height: 12),
-                  Container(
-                    padding: const EdgeInsets.all(12),
-                    decoration: BoxDecoration(
-                      color: const Color(0xFFE6F7EE),
-                      borderRadius: BorderRadius.circular(12),
-                      border: Border.all(color: const Color(0xFF81C7A5)),
-                    ),
-                    child: Row(
-                      children: [
-                        const Icon(Icons.campaign, color: Color(0xFF1B8A5A)),
-                        const SizedBox(width: 10),
-                        Expanded(
-                          child: Text(
-                            'New data arrived for ${data.newlyLiveCodes.join(", ")} in the latest check!',
-                            style: const TextStyle(
-                              fontWeight: FontWeight.w600,
-                              color: Color(0xFF125A3B),
-                              fontSize: 13,
+              ),
+            ],
+          ),
+        ],
+      ),
+      body: Stack(
+        children: [
+          Column(
+            children: [
+              if (_checkingLive && _liveProgress != null)
+                Material(
+                  color: const Color(0xFFE8EAF6),
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      LinearProgressIndicator(
+                        value: _liveProgress!.fraction,
+                        minHeight: 3,
+                        backgroundColor: const Color(0xFFC5CAE9),
+                        color: const Color(0xFF1A237E),
+                      ),
+                      Padding(
+                        padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 8),
+                        child: Row(
+                          children: [
+                            const Icon(
+                              Icons.travel_explore,
+                              size: 16,
+                              color: Color(0xFF1A237E),
                             ),
+                            const SizedBox(width: 8),
+                            Expanded(
+                              child: Text(
+                                _liveProgress!.message,
+                                overflow: TextOverflow.ellipsis,
+                                style: const TextStyle(
+                                  fontSize: 12.5,
+                                  fontWeight: FontWeight.w600,
+                                  color: Color(0xFF1A237E),
+                                ),
+                              ),
+                            ),
+                          ],
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
+              Expanded(
+                child: StreamBuilder<MonitorSnapshot>(
+                  stream: widget.repository.watchLatestSnapshot(),
+                  builder: (context, streamSnap) {
+                    if (streamSnap.data != null) {
+                      _latestKnownSnapshot = streamSnap.data;
+                    }
+                    final data = _manualSnapshot ?? streamSnap.data;
+
+                    if (streamSnap.connectionState == ConnectionState.waiting &&
+                        data == null) {
+                      return const Center(child: CircularProgressIndicator());
+                    }
+
+                    if (data == null) {
+                      return Center(
+                        child: Padding(
+                          padding: const EdgeInsets.all(24),
+                          child: Text(
+                            streamSnap.hasError
+                                ? 'Failed to load data: ${streamSnap.error}'
+                                : 'No snapshot available.',
+                            textAlign: TextAlign.center,
                           ),
                         ),
-                      ],
-                    ),
-                  ),
-                ],
-                const SizedBox(height: 14),
-                TextField(
-                  controller: _searchController,
-                  onChanged: (value) => setState(() => _searchQuery = value),
-                  decoration: InputDecoration(
-                    hintText: 'Search state or code (e.g. Gujarat, S06)...',
-                    prefixIcon: const Icon(Icons.search),
-                    suffixIcon: _searchQuery.isNotEmpty
-                        ? IconButton(
-                            icon: const Icon(Icons.clear),
-                            onPressed: () {
-                              _searchController.clear();
-                              setState(() => _searchQuery = '');
-                            },
-                          )
-                        : null,
-                    filled: true,
-                    fillColor: Colors.white,
-                    contentPadding: const EdgeInsets.symmetric(vertical: 0, horizontal: 16),
-                    border: OutlineInputBorder(
-                      borderRadius: BorderRadius.circular(12),
-                      borderSide: BorderSide(color: Colors.grey.shade300),
-                    ),
-                    enabledBorder: OutlineInputBorder(
-                      borderRadius: BorderRadius.circular(12),
-                      borderSide: BorderSide(color: Colors.grey.shade300),
-                    ),
-                  ),
-                ),
-                const SizedBox(height: 10),
-                Wrap(
-                  spacing: 8,
-                  children: [
-                    ChoiceChip(
-                      label: Text('All (${data.totalStates})'),
-                      selected: _filter == _StateFilter.all,
-                      onSelected: (_) => setState(() => _filter = _StateFilter.all),
-                    ),
-                    ChoiceChip(
-                      label: Text('Live (${data.dataHasComeCount})'),
-                      selected: _filter == _StateFilter.live,
-                      onSelected: (_) => setState(() => _filter = _StateFilter.live),
-                    ),
-                    ChoiceChip(
-                      label: Text('Pending (${data.dataHasNotComeCount})'),
-                      selected: _filter == _StateFilter.pending,
-                      onSelected: (_) => setState(() => _filter = _StateFilter.pending),
-                    ),
-                    if (data.newlyLiveCodes.isNotEmpty)
-                      ChoiceChip(
-                        label: Text('New (${data.newlyLiveCodes.length})'),
-                        selected: _filter == _StateFilter.newlyLive,
-                        onSelected: (_) => setState(() => _filter = _StateFilter.newlyLive),
+                      );
+                    }
+
+                    final filtered = _applyFilters(data);
+                    final checkedLabel = data.checkedAtDateTime != null
+                        ? DateFormat('dd MMM yyyy, hh:mm a')
+                            .format(data.checkedAtDateTime!)
+                        : data.checkedAt;
+
+                    return RefreshIndicator(
+                      onRefresh: () async {
+                        _startLiveCheck();
+                        await _syncUnreadBadge();
+                      },
+                      child: ListView(
+                        padding: const EdgeInsets.fromLTRB(14, 14, 14, 24),
+                        children: [
+                          _SourceBanner(
+                            isCloud: data.isFromCloud,
+                            isLiveDeviceCheck: data.isFromLiveDeviceCheck,
+                            year: data.year,
+                            checkedLabel: checkedLabel,
+                            alertsActive: widget.notificationService.isSubscribed,
+                          ),
+                          const SizedBox(height: 12),
+                          Row(
+                            children: [
+                              Expanded(
+                                child: _SummaryCard(
+                                  label: 'Total States',
+                                  value: data.totalStates.toString(),
+                                  color: const Color(0xFF283593),
+                                  icon: Icons.public,
+                                ),
+                              ),
+                              const SizedBox(width: 8),
+                              Expanded(
+                                child: _SummaryCard(
+                                  label: 'Data Come',
+                                  value: data.dataHasComeCount.toString(),
+                                  color: const Color(0xFF1B8A5A),
+                                  icon: Icons.check_circle_outline,
+                                ),
+                              ),
+                              const SizedBox(width: 8),
+                              Expanded(
+                                child: _SummaryCard(
+                                  label: 'Pending',
+                                  value: data.dataHasNotComeCount.toString(),
+                                  color: const Color(0xFFD97706),
+                                  icon: Icons.hourglass_empty,
+                                ),
+                              ),
+                            ],
+                          ),
+                          if (data.newlyLiveCodes.isNotEmpty) ...[
+                            const SizedBox(height: 12),
+                            Container(
+                              padding: const EdgeInsets.all(12),
+                              decoration: BoxDecoration(
+                                color: const Color(0xFFE6F7EE),
+                                borderRadius: BorderRadius.circular(12),
+                                border: Border.all(color: const Color(0xFF81C7A5)),
+                              ),
+                              child: Row(
+                                children: [
+                                  const Icon(Icons.campaign, color: Color(0xFF1B8A5A)),
+                                  const SizedBox(width: 10),
+                                  Expanded(
+                                    child: Text(
+                                      'New data arrived for ${data.newlyLiveCodes.join(", ")} in the latest check!',
+                                      style: const TextStyle(
+                                        fontWeight: FontWeight.w600,
+                                        color: Color(0xFF125A3B),
+                                        fontSize: 13,
+                                      ),
+                                    ),
+                                  ),
+                                ],
+                              ),
+                            ),
+                          ],
+                          const SizedBox(height: 14),
+                          TextField(
+                            controller: _searchController,
+                            onChanged: (value) => setState(() => _searchQuery = value),
+                            decoration: InputDecoration(
+                              hintText: 'Search state or code (e.g. Gujarat, S06)...',
+                              prefixIcon: const Icon(Icons.search),
+                              suffixIcon: _searchQuery.isNotEmpty
+                                  ? IconButton(
+                                      icon: const Icon(Icons.clear),
+                                      onPressed: () {
+                                        _searchController.clear();
+                                        setState(() => _searchQuery = '');
+                                      },
+                                    )
+                                  : null,
+                              filled: true,
+                              fillColor: Colors.white,
+                              contentPadding: const EdgeInsets.symmetric(
+                                vertical: 0,
+                                horizontal: 16,
+                              ),
+                              border: OutlineInputBorder(
+                                borderRadius: BorderRadius.circular(12),
+                                borderSide: BorderSide(color: Colors.grey.shade300),
+                              ),
+                              enabledBorder: OutlineInputBorder(
+                                borderRadius: BorderRadius.circular(12),
+                                borderSide: BorderSide(color: Colors.grey.shade300),
+                              ),
+                            ),
+                          ),
+                          const SizedBox(height: 10),
+                          Wrap(
+                            spacing: 8,
+                            children: [
+                              ChoiceChip(
+                                label: Text('All (${data.totalStates})'),
+                                selected: _filter == _StateFilter.all,
+                                onSelected: (_) => setState(() => _filter = _StateFilter.all),
+                              ),
+                              ChoiceChip(
+                                label: Text('Live (${data.dataHasComeCount})'),
+                                selected: _filter == _StateFilter.live,
+                                onSelected: (_) => setState(() => _filter = _StateFilter.live),
+                              ),
+                              ChoiceChip(
+                                label: Text('Pending (${data.dataHasNotComeCount})'),
+                                selected: _filter == _StateFilter.pending,
+                                onSelected: (_) =>
+                                    setState(() => _filter = _StateFilter.pending),
+                              ),
+                              if (data.newlyLiveCodes.isNotEmpty)
+                                ChoiceChip(
+                                  label: Text('New (${data.newlyLiveCodes.length})'),
+                                  selected: _filter == _StateFilter.newlyLive,
+                                  onSelected: (_) =>
+                                      setState(() => _filter = _StateFilter.newlyLive),
+                                ),
+                            ],
+                          ),
+                          const SizedBox(height: 12),
+                          if (filtered.isEmpty)
+                            Padding(
+                              padding: const EdgeInsets.symmetric(vertical: 32),
+                              child: Center(
+                                child: Text(
+                                  'No matching states found.',
+                                  style: TextStyle(color: Colors.grey.shade600),
+                                ),
+                              ),
+                            )
+                          else
+                            ...filtered.map(
+                              (state) => _StateCard(
+                                state: state,
+                                isNew: data.newlyLiveCodes.contains(state.stateCode),
+                              ),
+                            ),
+                        ],
                       ),
-                  ],
+                    );
+                  },
                 ),
-                const SizedBox(height: 12),
-                if (filtered.isEmpty)
-                  Padding(
-                    padding: const EdgeInsets.symmetric(vertical: 32),
-                    child: Center(
-                      child: Text(
-                        'No matching states found.',
-                        style: TextStyle(color: Colors.grey.shade600),
-                      ),
-                    ),
-                  )
-                else
-                  ...filtered.map(
-                    (state) => _StateCard(
-                      state: state,
-                      isNew: data.newlyLiveCodes.contains(state.stateCode),
-                    ),
-                  ),
-              ],
+              ),
+            ],
+          ),
+          // Keep a 1x1 non-interactive WebView mounted only during an active live check
+          // so JS/fetch timers are never throttled by Android.
+          if (_checkingLive && _liveChecker != null)
+            Positioned(
+              right: 0,
+              bottom: 0,
+              width: 1,
+              height: 1,
+              child: IgnorePointer(
+                child: Opacity(
+                  opacity: 0.01,
+                  child: WebViewWidget(controller: _liveChecker!.controller),
+                ),
+              ),
             ),
-          );
-        },
+        ],
       ),
     );
   }
@@ -418,12 +761,14 @@ class _HomeScreenState extends State<HomeScreen> {
 
 class _SourceBanner extends StatelessWidget {
   final bool isCloud;
+  final bool isLiveDeviceCheck;
   final String year;
   final String checkedLabel;
   final bool alertsActive;
 
   const _SourceBanner({
     required this.isCloud,
+    required this.isLiveDeviceCheck,
     required this.year,
     required this.checkedLabel,
     required this.alertsActive,
@@ -431,9 +776,16 @@ class _SourceBanner extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    final bg = isCloud ? const Color(0xFFE8F5E9) : const Color(0xFFFFF8E1);
-    final fg = isCloud ? const Color(0xFF1B5E20) : const Color(0xFF8A5300);
-    final border = isCloud ? const Color(0xFFA5D6A7) : const Color(0xFFFFE082);
+    final bool isLive = isCloud || isLiveDeviceCheck;
+    final bg = isLive ? const Color(0xFFE8F5E9) : const Color(0xFFFFF8E1);
+    final fg = isLive ? const Color(0xFF1B5E20) : const Color(0xFF8A5300);
+    final border = isLive ? const Color(0xFFA5D6A7) : const Color(0xFFFFE082);
+
+    final title = isLiveDeviceCheck
+        ? 'LIVE PHONE CHECK • Year $year${alertsActive ? " • Alerts ON" : ""}'
+        : (isCloud
+            ? 'LIVE CLOUD SYNC • Year $year${alertsActive ? " • Alerts ON" : ""}'
+            : 'LOCAL SNAPSHOT • Year $year (tap refresh to check live)');
 
     return Container(
       padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
@@ -445,7 +797,9 @@ class _SourceBanner extends StatelessWidget {
       child: Row(
         children: [
           Icon(
-            isCloud ? Icons.cloud_done : Icons.cloud_off,
+            isLiveDeviceCheck
+                ? Icons.travel_explore
+                : (isCloud ? Icons.cloud_done : Icons.cloud_off),
             size: 20,
             color: fg,
           ),
@@ -455,9 +809,7 @@ class _SourceBanner extends StatelessWidget {
               crossAxisAlignment: CrossAxisAlignment.start,
               children: [
                 Text(
-                  isCloud
-                      ? 'LIVE CLOUD SYNC • Year $year${alertsActive ? " • Alerts ON" : ""}'
-                      : 'LOCAL SNAPSHOT • Year $year (add google-services.json for live cloud)',
+                  title,
                   style: TextStyle(
                     fontWeight: FontWeight.w700,
                     fontSize: 12,

@@ -1,7 +1,9 @@
+import 'dart:async';
 import 'dart:convert';
 
 import 'package:cloud_firestore/cloud_firestore.dart';
 import 'package:flutter/services.dart';
+import 'package:shared_preferences/shared_preferences.dart';
 
 import '../models/state_status.dart';
 
@@ -10,15 +12,37 @@ class ErollRepository {
   static const String _latestDoc = 'latest';
   static const String _eventsSubcollection = 'events';
   static const String _localAssetPath = 'assets/initial_snapshot.json';
+  static const String _localEventsKey = 'local_monitor_events';
+  static const String _cachedLiveSnapshotKey = 'cached_live_device_snapshot';
 
   final bool firebaseReady;
 
   const ErollRepository({required this.firebaseReady});
 
   Future<MonitorSnapshot> loadLocalFallback() async {
+    final prefs = await SharedPreferences.getInstance();
+    final cachedRaw = prefs.getString(_cachedLiveSnapshotKey);
+    if (cachedRaw != null && cachedRaw.isNotEmpty) {
+      try {
+        final decoded = jsonDecode(cachedRaw) as Map<String, dynamic>;
+        return MonitorSnapshot.fromJson(
+          decoded,
+          isFromCloud: false,
+          isFromLiveDeviceCheck: true,
+        );
+      } catch (_) {
+        // Fall through to bundled asset.
+      }
+    }
+
     final raw = await rootBundle.loadString(_localAssetPath);
     final decoded = jsonDecode(raw) as Map<String, dynamic>;
     return MonitorSnapshot.fromJson(decoded, isFromCloud: false);
+  }
+
+  Future<void> saveLocalLiveSnapshot(MonitorSnapshot snapshot) async {
+    final prefs = await SharedPreferences.getInstance();
+    await prefs.setString(_cachedLiveSnapshotKey, jsonEncode(snapshot.toJson()));
   }
 
   Stream<MonitorSnapshot> watchLatestSnapshot() async* {
@@ -38,7 +62,7 @@ class ErollRepository {
     }
   }
 
-  Future<MonitorSnapshot> fetchLatestOnce() async {
+  Future<MonitorSnapshot> fetchLatestOnce({bool forceServer = false}) async {
     if (!firebaseReady) {
       return loadLocalFallback();
     }
@@ -46,7 +70,7 @@ class ErollRepository {
     final doc = await FirebaseFirestore.instance
         .collection(_collection)
         .doc(_latestDoc)
-        .get(const GetOptions(source: Source.serverAndCache));
+        .get(GetOptions(source: forceServer ? Source.server : Source.serverAndCache));
 
     final data = doc.data();
     if (doc.exists && data != null) {
@@ -55,17 +79,56 @@ class ErollRepository {
     return loadLocalFallback();
   }
 
-  Future<List<MonitorEvent>> fetchRecentEvents({int limit = 20}) async {
-    if (!firebaseReady) return const [];
+  Future<void> saveLocalEvent(MonitorEvent event) async {
+    final prefs = await SharedPreferences.getInstance();
+    final existingRaw = prefs.getString(_localEventsKey);
+    final list = <Map<String, dynamic>>[];
+    if (existingRaw != null && existingRaw.isNotEmpty) {
+      try {
+        final decoded = jsonDecode(existingRaw) as List<dynamic>;
+        list.addAll(decoded.whereType<Map<String, dynamic>>());
+      } catch (_) {}
+    }
+    list.insert(0, event.toJson());
+    if (list.length > 30) {
+      list.removeRange(30, list.length);
+    }
+    await prefs.setString(_localEventsKey, jsonEncode(list));
+  }
 
-    final query = await FirebaseFirestore.instance
-        .collection(_collection)
-        .doc(_latestDoc)
-        .collection(_eventsSubcollection)
-        .orderBy('timestamp', descending: true)
-        .limit(limit)
-        .get();
+  Future<List<MonitorEvent>> fetchRecentEvents({int limit = 25}) async {
+    final combined = <MonitorEvent>[];
 
-    return query.docs.map((d) => MonitorEvent.fromJson(d.data())).toList();
+    if (firebaseReady) {
+      try {
+        final query = await FirebaseFirestore.instance
+            .collection(_collection)
+            .doc(_latestDoc)
+            .collection(_eventsSubcollection)
+            .orderBy('timestamp', descending: true)
+            .limit(limit)
+            .get();
+
+        combined.addAll(query.docs.map((d) => MonitorEvent.fromJson(d.data())));
+      } catch (_) {
+        // Still return local events if offline.
+      }
+    }
+
+    final prefs = await SharedPreferences.getInstance();
+    final localRaw = prefs.getString(_localEventsKey);
+    if (localRaw != null && localRaw.isNotEmpty) {
+      try {
+        final decoded = jsonDecode(localRaw) as List<dynamic>;
+        combined.addAll(
+          decoded
+              .whereType<Map<String, dynamic>>()
+              .map(MonitorEvent.fromJson),
+        );
+      } catch (_) {}
+    }
+
+    combined.sort((a, b) => b.timestamp.compareTo(a.timestamp));
+    return combined.take(limit).toList();
   }
 }

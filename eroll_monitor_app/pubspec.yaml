@@ -39,6 +39,8 @@ dependencies:
   firebase_messaging: ^17.0.1
   flutter_local_notifications: ^20.1.0
   intl: ^0.20.3
+  webview_flutter: ^4.13.1
+  shared_preferences: ^2.5.5
 
 dev_dependencies:
   flutter_test:

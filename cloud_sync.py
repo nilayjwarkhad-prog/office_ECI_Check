@@ -153,8 +153,14 @@ def merge_preserving_errors(
     return merged
 
 
-def send_fcm_notification(title: str, body: str, data: Dict[str, str] | None = None) -> str:
+def send_fcm_notification(
+    title: str,
+    body: str,
+    data: Dict[str, str] | None = None,
+    notification_count: int = 1,
+) -> str:
     """Send a high-priority push notification to all devices subscribed to FCM_TOPIC."""
+    badge_count = max(1, int(notification_count))
     msg = messaging.Message(
         notification=messaging.Notification(title=title, body=body),
         data={k: str(v) for k, v in (data or {}).items()},
@@ -165,11 +171,12 @@ def send_fcm_notification(title: str, body: str, data: Dict[str, str] | None = N
                 channel_id=ANDROID_CHANNEL_ID,
                 priority="high",
                 sound="default",
+                notification_count=badge_count,
             ),
         ),
     )
     message_id = messaging.send(msg)
-    print(f"[fcm] Sent notification to topic '{FCM_TOPIC}' -> {message_id}")
+    print(f"[fcm] Sent notification (badge={badge_count}) to topic '{FCM_TOPIC}' -> {message_id}")
     return message_id
 
 
@@ -325,7 +332,9 @@ def main() -> int:
                 "type": "eroll_update",
                 "year": year,
                 "newly_live_codes": ",".join(s["state_code"] for s in newly_live),
+                "change_count": str(len(newly_live) + len(new_rolls)),
             },
+            notification_count=max(1, len(newly_live) + len(new_rolls)),
         )
     elif not prev_doc.exists and args.notify_on_first_run:
         send_fcm_notification(

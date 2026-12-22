@@ -13,6 +13,7 @@ Future<void> _firebaseMessagingBackgroundHandler(RemoteMessage message) async {
   } catch (_) {
     // Ignore when Firebase config is not present yet.
   }
+  await NotificationService.incrementUnreadFromBackground();
 }
 
 Future<void> main() async {
