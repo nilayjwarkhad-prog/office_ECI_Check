@@ -3,6 +3,7 @@ import 'dart:convert';
 
 import 'package:flutter/material.dart';
 import 'package:webview_flutter/webview_flutter.dart';
+import 'package:webview_flutter_android/webview_flutter_android.dart';
 
 import '../models/state_status.dart';
 
@@ -22,14 +23,6 @@ class LiveCheckProgress {
 
 /// Runs a live 36-state check directly on the phone against
 /// https://voters.eci.gov.in/download-eroll using an embedded WebView.
-///
-/// Key reliability guarantees:
-/// - Visits homepage first (so the SPA JS bundle loads cleanly), with 1 automatic retry.
-/// - Waits for full React hydration after `#stateCode` renders.
-/// - Resets React's internal `_valueTracker` and dispatches both `input` and `change` events.
-/// - Reads the actual JSON response from `get-publish-eroll-type` (`status: "Success"` vs
-///   `statusCode: 417` "not available") in addition to reading the updated dropdown DOM.
-/// - Never treats HTTP errors, timeouts, or network failures as "DATA HAS NOT COME".
 class LiveEciWebChecker {
   static const String _homeUrl = 'https://voters.eci.gov.in/';
   static const String _erollUrl = 'https://voters.eci.gov.in/download-eroll';
@@ -45,6 +38,7 @@ class LiveEciWebChecker {
   bool _retriedErollLoad = false;
   bool _disposed = false;
   Timer? _timeoutTimer;
+  String _lastGatewayError = '';
 
   LiveEciWebChecker({
     required this.onProgress,
@@ -62,12 +56,27 @@ class LiveEciWebChecker {
         NavigationDelegate(
           onPageFinished: _handlePageFinished,
           onWebResourceError: (err) {
+            final url = err.url ?? '';
+            if (url.contains('gateway-voters.eci.gov.in') ||
+                url.contains('get-publish-eroll-type')) {
+              _lastGatewayError = '${err.description} (code ${err.errorCode})';
+            }
             if (_running && err.isForMainFrame == true) {
               _fail('Could not load ECI portal: ${err.description}');
             }
           },
         ),
       );
+
+    // Enable third-party cookies on Android WebView so voters.eci.gov.in can call
+    // cross-origin gateway-voters.eci.gov.in (which sets Access-Control-Allow-Credentials: true).
+    final platformController = controller.platform;
+    if (platformController is AndroidWebViewController) {
+      final cookieManager = WebViewCookieManager().platform;
+      if (cookieManager is AndroidWebViewCookieManager) {
+        cookieManager.setAcceptThirdPartyCookies(platformController, true);
+      }
+    }
   }
 
   bool get isRunning => _running;
@@ -78,6 +87,7 @@ class LiveEciWebChecker {
     _stageHomeDone = false;
     _stageErollStarted = false;
     _retriedErollLoad = false;
+    _lastGatewayError = '';
 
     _timeoutTimer?.cancel();
     _timeoutTimer = Timer(const Duration(seconds: 210), () {
@@ -100,7 +110,8 @@ class LiveEciWebChecker {
     if (!_running || _disposed) return;
     _running = false;
     _timeoutTimer?.cancel();
-    onError(message);
+    final extra = _lastGatewayError.isNotEmpty ? ' [$_lastGatewayError]' : '';
+    onError('$message$extra');
   }
 
   Future<void> _handlePageFinished(String url) async {
@@ -157,15 +168,16 @@ class LiveEciWebChecker {
             rawResults.where((r) => r['status'] == 'DATA HAS COME').length;
 
         if (rawResults.isEmpty) {
-          onError('No state options were found on ECI portal.');
+          _fail('No state options were found on ECI portal.');
           return;
         }
         if (errorCount > (rawResults.length * 0.25)) {
           final sampleErr = rawResults
               .map((r) => (r['error'] ?? '').toString())
               .firstWhere((e) => e.isNotEmpty, orElse: () => 'API error');
+          final gw = _lastGatewayError.isNotEmpty ? ' | $_lastGatewayError' : '';
           onError(
-            'Live check aborted ($errorCount/${rawResults.length} states failed: $sampleErr). '
+            'Live check aborted ($errorCount/${rawResults.length} failed: $sampleErr$gw). '
             'Keeping previous valid data.',
           );
           return;
@@ -202,7 +214,6 @@ class LiveEciWebChecker {
   const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
   try {
-    // 1. Wait for #stateCode dropdown to render
     let stateSel = null;
     for (let i = 0; i < 45; i++) {
       stateSel = document.getElementById('stateCode');
@@ -214,10 +225,8 @@ class LiveEciWebChecker {
       return;
     }
 
-    // 2. Allow React hydration & event handlers to finish attaching
     await sleep(1800);
 
-    // 3. Hook fetch & XMLHttpRequest once to inspect actual API response status & JSON
     if (!window.__eciHooked) {
       window.__eciHooked = true;
       window.__eciSeq = 0;
@@ -261,12 +270,16 @@ class LiveEciWebChecker {
       const origSend = XMLHttpRequest.prototype.send;
       XMLHttpRequest.prototype.send = function () {
         if (this.__eciUrl && this.__eciUrl.includes('get-publish-eroll-type')) {
+          this.addEventListener('error', () => {
+            this.__eciXhrErr = 'XHR network/CORS/TLS error';
+          });
           this.addEventListener('loadend', () => {
             window.__eciLastStatus = this.status || 0;
             try {
-              window.__eciLastBody = (this.responseText || '').slice(0, 1200);
+              const txt = (this.responseText || '').slice(0, 1200);
+              window.__eciLastBody = txt || this.__eciXhrErr || '';
             } catch (_) {
-              window.__eciLastBody = '';
+              window.__eciLastBody = this.__eciXhrErr || '';
             }
             window.__eciSeq = (window.__eciSeq || 0) + 1;
           });
@@ -298,6 +311,8 @@ class LiveEciWebChecker {
     };
 
     const results = [];
+    let consecutiveZero = 0;
+
     for (let i = 0; i < stateOptions.length; i++) {
       const opt = stateOptions[i];
       send({
@@ -316,7 +331,6 @@ class LiveEciWebChecker {
         waited += 120;
       }
 
-      // Retry once if the synthetic event didn't fire the API request.
       if ((window.__eciSeq || 0) === prevSeq) {
         triggerSelect('');
         await sleep(250);
@@ -340,7 +354,8 @@ class LiveEciWebChecker {
       if (!seqOk) {
         errMsg = 'Timed out waiting for roll-type API';
       } else if (apiStatus !== 200) {
-        errMsg = `ECI API returned HTTP ${apiStatus}`;
+        const detail = rawBody ? ` (${rawBody.slice(0, 120)})` : '';
+        errMsg = `ECI API returned HTTP ${apiStatus}${detail}`;
       } else {
         try {
           const parsed = JSON.parse(rawBody);
@@ -362,7 +377,20 @@ class LiveEciWebChecker {
         }
       }
 
-      // Give React a moment to populate dependent dropdowns (districts / ACs).
+      if (seqOk && apiStatus === 0) {
+        consecutiveZero++;
+        if (consecutiveZero >= 3) {
+          const detail = rawBody ? ` (${rawBody.slice(0, 120)})` : '';
+          send({
+            type: 'error',
+            message: `ECI API blocked/unreachable on phone WebView: HTTP 0${detail}. Use Sync from Cloud instead.`
+          });
+          return;
+        }
+      } else {
+        consecutiveZero = 0;
+      }
+
       await sleep(apiSaysLive ? 600 : 250);
 
       const selects = Array.from(document.querySelectorAll('select'));

@@ -122,7 +122,10 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
           _liveProgress = null;
         });
         ScaffoldMessenger.of(context).showSnackBar(
-          SnackBar(content: Text(error)),
+          SnackBar(
+            duration: const Duration(seconds: 8),
+            content: Text(error),
+          ),
         );
       },
     );
