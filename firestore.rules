@@ -1,0 +1,11 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    // Mobile app only reads the latest roll status and change events.
+    // Writes happen strictly from your cloud runner using the Firebase Admin SDK.
+    match /eroll_monitor/{document=**} {
+      allow read: if true;
+      allow write: if false;
+    }
+  }
+}

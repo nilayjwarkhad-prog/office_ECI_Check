@@ -1,0 +1,20 @@
+# Python
+.venv/
+__pycache__/
+*.py[cod]
+
+# Secrets / credentials (NEVER commit these!)
+firebase-service-account.json
+*service-account*.json
+google-services.json
+eroll_monitor_app/android/app/google-services.json
+eroll_monitor_app/ios/Runner/GoogleService-Info.plist
+eroll_monitor_app/lib/firebase_options.dart
+
+# Flutter / Android build outputs
+eroll_monitor_app/build/
+eroll_monitor_app/android/build/
+eroll_monitor_app/.dart_tool/
+eroll_monitor_app/.flutter-plugins*
+eroll_monitor_app/android/.gradle/
+eroll_monitor_app/android/local.properties
