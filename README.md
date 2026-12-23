@@ -5,7 +5,7 @@ Monitors every State/UT on `https://voters.eci.gov.in/download-eroll` and alerts
 ## Architecture
 
 ```text
-GitHub Actions (every 30 min) / Cloud VM / Local PC
+GitHub Actions (9:00 AM & 9:00 PM IST daily + on-demand from app Refresh)
   └── cloud_sync.py -> check_eroll_states.py (Playwright)
         ├── Updates Firestore: eroll_monitor/latest
         ├── Logs changes:      eroll_monitor/latest/events
@@ -21,7 +21,7 @@ GitHub Actions (every 30 min) / Cloud VM / Local PC
 
 - [check_eroll_states.py](check_eroll_states.py) — Playwright checker across all 36 States/UTs.
 - [cloud_sync.py](cloud_sync.py) — Cloud wrapper that compares against Firestore, avoids duplicate alerts, updates the live snapshot, and sends FCM push notifications.
-- [.github/workflows/check_and_notify.yml](.github/workflows/check_and_notify.yml) — Scheduled GitHub Actions workflow (every 30 min + manual `test_notify` and `dry_run` triggers).
+- [.github/workflows/check_and_notify.yml](.github/workflows/check_and_notify.yml) — Scheduled GitHub Actions workflow (**9:00 AM & 9:00 PM IST** daily + manual/app-triggered `workflow_dispatch`).
 - [firestore.rules](firestore.rules) — Read-only Firestore security rules for the mobile app.
 - [eroll_monitor_app/](eroll_monitor_app/) — Native Android Flutter app (shows local snapshot until `google-services.json` is added, then switches automatically to live Firestore + FCM).
 - [SETUP_GUIDE.md](SETUP_GUIDE.md) — Step-by-step instructions to connect Firebase, build the APK, and activate the cloud schedule.
