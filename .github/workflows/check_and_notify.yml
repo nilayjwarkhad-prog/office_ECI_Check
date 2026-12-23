@@ -81,3 +81,54 @@ jobs:
             eroll_state_report.csv
             eroll_state_report.json
           retention-days: 7
+
+  retry-after-20-min:
+    name: Retry after 20 minutes
+    needs: check-and-notify
+    if: failure() && inputs.test_notify != true && inputs.dry_run != true
+    runs-on: ubuntu-latest
+    timeout-minutes: 35
+
+    steps:
+      - name: Wait 20 minutes before retrying
+        run: |
+          echo "Previous run failed — waiting 20 minutes before retrying..."
+          sleep 1200
+
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+          cache: 'pip'
+
+      - name: Install Python dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt
+
+      - name: Install Playwright Chromium
+        run: playwright install --with-deps chromium
+
+      - name: Retry cloud sync & notify
+        env:
+          FIREBASE_SERVICE_ACCOUNT_JSON: ${{ secrets.FIREBASE_SERVICE_ACCOUNT_JSON }}
+          FCM_TOPIC: eroll_updates
+        run: |
+          if [ -n "${{ inputs.year }}" ]; then
+            python cloud_sync.py --year "${{ inputs.year }}"
+          else
+            python cloud_sync.py
+          fi
+
+      - name: Upload retry CSV/JSON report artifact
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: eroll-report-retry-${{ github.run_id }}
+          path: |
+            eroll_state_report.csv
+            eroll_state_report.json
+          retention-days: 7
