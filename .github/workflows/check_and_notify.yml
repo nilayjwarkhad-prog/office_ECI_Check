@@ -2,9 +2,10 @@ name: Check ECI Roll Status & Notify
 
 on:
   schedule:
-    # 9:00 AM IST (03:30 UTC) and 9:00 PM IST (15:30 UTC) daily.
-    - cron: '30 3 * * *'
-    - cron: '30 15 * * *'
+    # Off-peak minutes (~8:53 AM IST / 03:23 UTC and ~8:53 PM IST / 15:23 UTC daily)
+    # to avoid heavy GitHub Actions :00 / :30 cron queue congestion.
+    - cron: '23 3 * * *'
+    - cron: '23 15 * * *'
   workflow_dispatch:
     inputs:
       test_notify:
